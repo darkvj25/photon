@@ -9,6 +9,13 @@ import {
 import './App.css'
 import { auth, isFirebaseConfigured } from './services/firebase'
 import {
+  publishMatchScore,
+  watchMatchScores,
+  watchMatchmaking,
+  type OnlineMatchMode,
+  type OnlineMatchSession,
+} from './services/matchmaking'
+import {
   createUserWithEmailAndPassword,
   GoogleAuthProvider,
   sendPasswordResetEmail,
@@ -19,7 +26,9 @@ import {
 } from 'firebase/auth'
 
 type MainScreen = 'lobby' | 'loadout' | 'missions' | 'profile' | 'leaderboard'
-type Screen = 'splash' | 'auth' | 'arena' | MainScreen
+type Screen = 'splash' | 'auth' | 'arena' | 'matchmaking' | MainScreen
+
+type PlayMode = 'targetHunt' | OnlineMatchMode
 
 type WeaponDefinition = {
   id: string
@@ -312,16 +321,20 @@ function Topbar({ onProfile }: { onProfile: () => void }) {
   )
 }
 
-function Lobby({ onNavigate, onPractice, playerName }: { onNavigate: (screen: MainScreen) => void; onPractice: () => void; playerName: string }) {
-  const [activeMode, setActiveMode] = useState('Target Hunt')
+function Lobby({ onNavigate, onPractice, onFindMatch, playerName }: { onNavigate: (screen: MainScreen) => void; onPractice: () => void; onFindMatch: (mode: OnlineMatchMode) => void; playerName: string }) {
+  const [activeMode, setActiveMode] = useState<PlayMode>('targetHunt')
   const [stats] = useState(readPracticeStats)
   const initials = playerName.trim().split(/\s+/).filter(Boolean).slice(0, 2).map(part => part[0]).join('').toUpperCase() || 'PX'
   const missions = getDailyMissions(stats)
   const modes = [
-    { name: 'Team Deathmatch', icon: Users, available: false },
-    { name: 'Free For All', icon: Crosshair, available: false },
-    { name: 'Target Hunt', icon: Target, available: true },
-  ]
+    { id: 'teamDeathmatch', name: 'Team Deathmatch', icon: Users, subtitle: 'ONLINE // 2–4 OPERATORS' },
+    { id: 'freeForAll', name: 'Free For All', icon: Crosshair, subtitle: 'ONLINE // 2–4 OPERATORS' },
+    { id: 'targetHunt', name: 'Target Hunt', icon: Target, subtitle: 'SOLO // CAMERA RANGE' },
+  ] as const
+  const startSelectedMode = () => {
+    if (activeMode === 'targetHunt') onPractice()
+    else onFindMatch(activeMode)
+  }
   return (
     <div className="app-shell">
       <Topbar onProfile={() => onNavigate('profile')} />
@@ -345,24 +358,25 @@ function Lobby({ onNavigate, onPractice, playerName }: { onNavigate: (screen: Ma
             <div className="xp"><div className="xp-meta"><span>XP</span><span>68%</span></div><div className="xp-track"><span /></div></div>
           </motion.div>
           <motion.div className="hero-action" initial={{ scale: .98, opacity: 0 }} animate={{ scale: 1, opacity: 1 }}>
-            <div className="status-line">Local // Practice range ready</div>
-            <button className="play-button" onClick={onPractice}>
+            <div className="status-line">{activeMode === 'targetHunt' ? 'Local // Practice range ready' : 'Online // Matchmaking ready'}</div>
+            <button className="play-button" onClick={startSelectedMode}>
               <Zap size={29} />
-              <div><span>START PRACTICE</span><small>SOLO // CAMERA TARGET RANGE</small></div>
+              <div>
+                <span>{activeMode === 'targetHunt' ? 'START PRACTICE' : 'FIND ONLINE MATCH'}</span>
+                <small>{activeMode === 'targetHunt' ? 'SOLO // CAMERA TARGET RANGE' : 'LIVE PLAYERS // FIRESTORE MATCHMAKING'}</small>
+              </div>
             </button>
           </motion.div>
           <div className="mode-grid">
-            {modes.map(({ name, icon: Icon, available }) => (
+            {modes.map(({ id, name, icon: Icon, subtitle }) => (
               <button
-                key={name}
-                className={`mode-card ${activeMode === name ? 'active' : ''}`}
-                disabled={!available}
-                aria-label={available ? `Select ${name}` : `${name} unavailable: online matchmaking is not configured`}
-                title={available ? undefined : 'Online matchmaking is not configured yet'}
-                onClick={() => available && setActiveMode(name)}
+                key={id}
+                className={`mode-card ${activeMode === id ? 'active' : ''}`}
+                aria-pressed={activeMode === id}
+                aria-label={`Select ${name}`}
+                onClick={() => setActiveMode(id)}
               >
-                <Icon size={17} /><strong>{name}</strong>
-                {!available && <small>ONLINE // UNAVAILABLE</small>}
+                <Icon size={17} /><strong>{name}</strong><small>{subtitle}</small>
               </button>
             ))}
           </div>
@@ -383,6 +397,51 @@ function Lobby({ onNavigate, onPractice, playerName }: { onNavigate: (screen: Ma
             )
           })}
         </aside>
+      </main>
+    </div>
+  )
+}
+
+function Matchmaking({ mode, displayName, onCancel, onFound, onProfile }: {
+  mode: OnlineMatchMode
+  displayName: string
+  onCancel: () => void
+  onFound: (match: OnlineMatchSession) => void
+  onProfile: () => void
+}) {
+  const [waitingCount, setWaitingCount] = useState(1)
+  const [error, setError] = useState('')
+
+  useEffect(() => watchMatchmaking(
+    mode,
+    displayName,
+    setWaitingCount,
+    onFound,
+    caught => {
+      const message = caught instanceof Error ? caught.message : 'Could not connect to matchmaking.'
+      setError(message.replace('Firebase:', '').trim())
+    },
+  ), [mode, displayName, onFound])
+
+  const modeName = mode === 'teamDeathmatch' ? 'TEAM DEATHMATCH' : 'FREE FOR ALL'
+
+  return (
+    <div className="app-shell feature-shell matchmaking-shell">
+      <Topbar onProfile={onProfile} />
+      <main className="matchmaking-page">
+        <div className="matchmaking-emblem"><Crosshair size={32} /></div>
+        <small>ONLINE // LIVE QUEUE</small>
+        <h1>{modeName}</h1>
+        <p>{error || 'Searching for other signed-in players. Match starts when at least two operators are ready.'}</p>
+        {!error && (
+          <div className="matchmaking-count">
+            <span className="matchmaking-pulse" />
+            <strong>{waitingCount}</strong>
+            <span>{waitingCount === 1 ? 'OPERATOR SEARCHING' : 'OPERATORS SEARCHING'}</span>
+          </div>
+        )}
+        {error && <div className="matchmaking-error" role="alert">{error}</div>}
+        <button className="matchmaking-cancel" onClick={onCancel}>CANCEL SEARCH</button>
       </main>
     </div>
   )
@@ -615,7 +674,7 @@ function Loadout({
   )
 }
 
-function PracticeArena({ weapon, onExit }: { weapon: WeaponDefinition; onExit: () => void }) {
+function PracticeArena({ weapon, match, onExit }: { weapon: WeaponDefinition; match: OnlineMatchSession | null; onExit: () => void }) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const [cameraReady, setCameraReady] = useState(false)
   const [cameraUnavailable, setCameraUnavailable] = useState(false)
@@ -623,7 +682,9 @@ function PracticeArena({ weapon, onExit }: { weapon: WeaponDefinition; onExit: (
   const [score, setScore] = useState(0)
   const [ammo, setAmmo] = useState(7)
   const [reserve, setReserve] = useState(50)
-  const [remaining, setRemaining] = useState(180)
+  const [remaining, setRemaining] = useState(() => match ? Math.max(0, Math.ceil((match.startedAt + match.durationSeconds * 1000 - Date.now()) / 1000)) : 180)
+  const [onlineScores, setOnlineScores] = useState<Record<string, number>>({})
+  const userId = auth?.currentUser?.uid ?? ''
   const [finished, setFinished] = useState(false)
   const [paused, setPaused] = useState(false)
   const [gyroEnabled, setGyroEnabled] = useState(false)
@@ -723,12 +784,36 @@ function PracticeArena({ weapon, onExit }: { weapon: WeaponDefinition; onExit: (
   }, [gyroEnabled])
 
   useEffect(() => {
-    if (finished || paused || (!cameraReady && !cameraUnavailable)) return
+    if (!match || !userId) return
+    return watchMatchScores(match.id, setOnlineScores, caught => {
+      const message = caught instanceof Error ? caught.message : 'Live match scores could not be loaded.'
+      setNotice(message.replace('Firebase:', '').trim())
+    })
+  }, [match?.id, userId])
+
+  useEffect(() => {
+    if (!match || !userId) return
+    const timer = window.setTimeout(() => {
+      void publishMatchScore(match.id, userId, score).catch(caught => {
+        const message = caught instanceof Error ? caught.message : 'Your score could not be published.'
+        setNotice(message.replace('Firebase:', '').trim())
+      })
+    }, 300)
+    return () => window.clearTimeout(timer)
+  }, [match?.id, userId, score])
+
+  useEffect(() => {
+    if (finished || (paused && !match) || (!cameraReady && !cameraUnavailable)) return
     const timer = window.setInterval(() => {
-      setRemaining(current => Math.max(current - 1, 0))
+      if (match) {
+        const timeLeft = Math.max(0, Math.ceil((match.startedAt + match.durationSeconds * 1000 - Date.now()) / 1000))
+        setRemaining(timeLeft)
+      } else {
+        setRemaining(current => Math.max(current - 1, 0))
+      }
     }, 1000)
     return () => window.clearInterval(timer)
-  }, [finished, paused, cameraReady, cameraUnavailable])
+  }, [finished, paused, cameraReady, cameraUnavailable, match])
 
   useEffect(() => {
     if (remaining === 0) setFinished(true)
@@ -819,20 +904,41 @@ function PracticeArena({ weapon, onExit }: { weapon: WeaponDefinition; onExit: (
   const targetDx = (aimPoint.x - Number.parseFloat(target.left)) * window.innerWidth / 100
   const targetDy = (aimPoint.y - Number.parseFloat(target.top)) * window.innerHeight / 100
   const targetLocked = gyroEnabled && Math.hypot(targetDx, targetDy) <= 40
+  const scoreFor = (playerUid: string) => playerUid === userId ? score : onlineScores[playerUid] ?? 0
+  const alphaScore = match?.players.filter(player => player.team === 'alpha').reduce((total, player) => total + scoreFor(player.uid), 0) ?? 0
+  const bravoScore = match?.players.filter(player => player.team === 'bravo').reduce((total, player) => total + scoreFor(player.uid), 0) ?? 0
+  const ownTeam = match?.players.find(player => player.uid === userId)?.team
+  const ffaRanking = match?.mode === 'freeForAll'
+    ? [...match.players].sort((first, second) => scoreFor(second.uid) - scoreFor(first.uid))
+    : []
+  const ffaPlace = match ? ffaRanking.findIndex(player => player.uid === userId) + 1 : 0
+  const resultHeading = !match
+    ? `${score} HITS`
+    : match.mode === 'teamDeathmatch'
+      ? alphaScore === bravoScore ? 'DRAW' : (ownTeam === 'alpha' ? alphaScore > bravoScore : bravoScore > alphaScore) ? 'VICTORY' : 'DEFEAT'
+      : `PLACE ${ffaPlace} OF ${match.players.length}`
+  const resultDetail = !match
+    ? 'TARGET RANGE COMPLETE'
+    : match.mode === 'teamDeathmatch'
+      ? `ALPHA ${alphaScore} // BRAVO ${bravoScore}`
+      : `${score} TARGET HITS`
 
   return (
-    <main className={`app-shell practice-shell ${cameraReady ? 'camera-ready' : ''} ${gyroEnabled ? 'is-aiming' : ''}`}>
+    <main className={`app-shell practice-shell ${match ? 'online-match-arena' : ''} ${cameraReady ? 'camera-ready' : ''} ${gyroEnabled ? 'is-aiming' : ''}`}>
       <video ref={videoRef} className="practice-video" autoPlay muted playsInline aria-hidden="true" />
       <div className="practice-scrim" />
       <WeaponPreview weapon={weapon} presentation="arena" />
       <header className="fps-header">
         <div className="fps-time-block">
-          <button className="fps-pause" onClick={() => setPaused(current => !current)} aria-label={paused ? 'Resume mission' : 'Pause mission'}>
+          <button className="fps-pause" onClick={() => setPaused(current => !current)} disabled={Boolean(match)} aria-label={match ? 'Online matches cannot be paused' : paused ? 'Resume mission' : 'Pause mission'}>
             {paused ? <Play size={17} /> : <Pause size={17} />}
           </button>
-          <div className="fps-time"><strong>{timeLabel}</strong><small>MISSION TIME</small></div>
+          <div className="fps-time"><strong>{timeLabel}</strong><small>{match ? 'MATCH TIME' : 'MISSION TIME'}</small></div>
         </div>
-        <div className="fps-objective"><small>OBJECTIVE // TARGET HUNT</small><strong>TARGET DOWN <span>·</span> RAVEN</strong></div>
+        <div className="fps-objective">
+          <small>{match ? `ONLINE // ${match.players.length} PLAYERS` : 'OBJECTIVE // TARGET HUNT'}</small>
+          <strong>{match?.mode === 'teamDeathmatch' ? 'TEAM DEATHMATCH' : match?.mode === 'freeForAll' ? 'FREE FOR ALL' : <>TARGET DOWN <span>·</span> RAVEN</>}</strong>
+        </div>
         <div className="fps-status-stack">
           <div className="fps-camera-state"><span className={cameraReady ? 'live-dot' : 'idle-dot'} />{cameraReady ? 'CAMERA LIVE' : cameraUnavailable ? 'CAMERA OFFLINE' : 'CONNECTING'}</div>
           <small className={`fps-gyro-state gyro-${gyroStatus}`} aria-live="polite">
@@ -840,6 +946,27 @@ function PracticeArena({ weapon, onExit }: { weapon: WeaponDefinition; onExit: (
           </small>
         </div>
       </header>
+      {match && (
+        <section className="online-match-scoreboard" aria-live="polite" aria-label="Live match scores">
+          <small>LIVE SCORE // YOUR HITS {String(score).padStart(2, '0')}</small>
+          {match.mode === 'teamDeathmatch' ? (
+            <div className="online-team-scores">
+              <div className={ownTeam === 'alpha' ? 'your-team' : ''}><span>ALPHA</span><strong>{alphaScore}</strong></div>
+              <b>VS</b>
+              <div className={ownTeam === 'bravo' ? 'your-team' : ''}><span>BRAVO</span><strong>{bravoScore}</strong></div>
+            </div>
+          ) : (
+            <div className="online-ffa-scores">
+              {ffaRanking.map((player, index) => (
+                <div className={player.uid === userId ? 'your-team' : ''} key={player.uid}>
+                  <small>{player.uid === userId ? 'YOU' : player.displayName}</small><strong>{scoreFor(player.uid)}</strong>
+                  <span>#{index + 1}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
       {!cameraReady && (
         <div className="fps-camera-note" role="status">
           {cameraUnavailable ? 'CAMERA OFFLINE // DRY RANGE' : 'CONNECTING CAMERA'}
@@ -887,8 +1014,9 @@ function PracticeArena({ weapon, onExit }: { weapon: WeaponDefinition; onExit: (
       )}
       {finished && (
         <section className="fps-overlay" aria-live="polite">
-          <small>RANGE COMPLETE</small>
-          <h1>{score} HITS</h1>
+          <small>{match ? 'ONLINE MATCH COMPLETE' : 'RANGE COMPLETE'}</small>
+          <h1>{resultHeading}</h1>
+          {match && <p className="fps-result-detail">{resultDetail}</p>}
           <button className="fps-overlay-primary" onClick={onExit}>RETURN TO LOBBY</button>
         </section>
       )}
@@ -1102,6 +1230,8 @@ function Leaderboard({ playerName, onBack, onProfile, onPractice }: {
 export default function App() {
   const [screen, setScreen] = useState<Screen>('splash')
   const [operatorName, setOperatorName] = useState('PHOTON_X')
+  const [onlineMode, setOnlineMode] = useState<OnlineMatchMode>('teamDeathmatch')
+  const [onlineMatch, setOnlineMatch] = useState<OnlineMatchSession | null>(null)
   const [equippedWeaponId, setEquippedWeaponId] = useState<string>(readEquippedWeaponId)
   const equippedWeapon = WEAPON_LOADOUT.find(weapon => weapon.id === equippedWeaponId) ?? WEAPON_LOADOUT[0]
 
@@ -1124,15 +1254,32 @@ export default function App() {
     }
   }
 
+  const startPractice = () => {
+    setOnlineMatch(null)
+    setScreen('arena')
+  }
+
+  const findOnlineMatch = (mode: OnlineMatchMode) => {
+    setOnlineMode(mode)
+    setOnlineMatch(null)
+    setScreen('matchmaking')
+  }
+
+  const openOnlineMatch = (match: OnlineMatchSession) => {
+    setOnlineMatch(match)
+    setScreen('arena')
+  }
+
   return (
     <AnimatePresence mode="wait">
       {screen === 'splash' && <Splash key="splash" onDone={() => setScreen('auth')} />}
       {screen === 'auth' && <Auth key="auth" onLogin={enterLobby} />}
-      {screen === 'lobby' && <Lobby key="lobby" playerName={operatorName} onNavigate={setScreen} onPractice={() => setScreen('arena')} />}
-      {screen === 'loadout' && <Loadout key="loadout" equippedWeaponId={equippedWeaponId} onEquip={equipWeapon} onBack={() => setScreen('lobby')} onPractice={() => setScreen('arena')} onProfile={() => setScreen('profile')} />}
-      {screen === 'missions' && <Missions key="missions" playerName={operatorName} onBack={() => setScreen('lobby')} onPractice={() => setScreen('arena')} onProfile={() => setScreen('profile')} />}
-      {screen === 'leaderboard' && <Leaderboard key="leaderboard" playerName={operatorName} onBack={() => setScreen('lobby')} onProfile={() => setScreen('profile')} onPractice={() => setScreen('arena')} />}
-      {screen === 'arena' && <PracticeArena key="arena" weapon={equippedWeapon} onExit={() => setScreen('lobby')} />}
+      {screen === 'lobby' && <Lobby key="lobby" playerName={operatorName} onNavigate={setScreen} onPractice={startPractice} onFindMatch={findOnlineMatch} />}
+      {screen === 'loadout' && <Loadout key="loadout" equippedWeaponId={equippedWeaponId} onEquip={equipWeapon} onBack={() => setScreen('lobby')} onPractice={startPractice} onProfile={() => setScreen('profile')} />}
+      {screen === 'missions' && <Missions key="missions" playerName={operatorName} onBack={() => setScreen('lobby')} onPractice={startPractice} onProfile={() => setScreen('profile')} />}
+      {screen === 'leaderboard' && <Leaderboard key="leaderboard" playerName={operatorName} onBack={() => setScreen('lobby')} onProfile={() => setScreen('profile')} onPractice={startPractice} />}
+      {screen === 'matchmaking' && <Matchmaking key="matchmaking" mode={onlineMode} displayName={operatorName} onCancel={() => setScreen('lobby')} onFound={openOnlineMatch} onProfile={() => setScreen('profile')} />}
+      {screen === 'arena' && <PracticeArena key={onlineMatch ? onlineMatch.id : 'practice-arena'} weapon={equippedWeapon} match={onlineMatch} onExit={() => { setOnlineMatch(null); setScreen('lobby') }} />}
       {screen === 'profile' && <Profile key="profile" displayName={operatorName} equippedWeaponName={equippedWeapon.name} onNameChange={setOperatorName} onBack={() => setScreen('lobby')} onSignOut={leaveAccount} />}
     </AnimatePresence>
   )

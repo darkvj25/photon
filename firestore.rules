@@ -1,18 +1,130 @@
-rules_version='2'
-
+rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /{document=**} {
-      // This rule allows anyone with your database reference to view, edit,
-      // and delete all data in your database. It is useful for getting
-      // started, but it is configured to expire after 30 days because it
-      // leaves your app open to attackers. At that time, all client
-      // requests to your database will be denied.
-      //
-      // Make sure to write security rules for your app before that time, or
-      // else all client requests to your database will be denied until you
-      // update your rules.
-      allow read, write: if request.time < timestamp.date(2027, 1, 21);
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function validMode(mode) {
+      return mode == 'teamDeathmatch' || mode == 'freeForAll';
+    }
+
+    function queueClaimedBy(matchId, uid, mode) {
+      let queuePath = /databases/$(database)/documents/matchQueue/$(uid);
+      return existsAfter(queuePath)
+        && getAfter(queuePath).data.status == 'matched'
+        && getAfter(queuePath).data.matchId == matchId
+        && getAfter(queuePath).data.mode == mode;
+    }
+
+    function isPlayer(matchId) {
+      let matchPath = /databases/$(database)/documents/matches/$(matchId);
+      return signedIn()
+        && exists(matchPath)
+        && get(matchPath).data.playerIds.hasAny([request.auth.uid]);
+    }
+
+    match /matchQueue/{uid} {
+      allow get, list: if signedIn();
+
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasAll(['uid', 'displayName', 'mode', 'status', 'matchId', 'queuedAt', 'lastSeen'])
+        && request.resource.data.keys().hasOnly(['uid', 'displayName', 'mode', 'status', 'matchId', 'queuedAt', 'lastSeen'])
+        && request.resource.data.uid == uid
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() > 0
+        && request.resource.data.displayName.size() <= 32
+        && validMode(request.resource.data.mode)
+        && request.resource.data.status == 'waiting'
+        && request.resource.data.matchId == null
+        && request.resource.data.queuedAt == request.time
+        && request.resource.data.lastSeen == request.time;
+
+      allow update: if signedIn() && (
+        (
+          request.auth.uid == uid
+          && resource.data.status == 'waiting'
+          && request.resource.data.status == 'waiting'
+          && request.resource.data.uid == uid
+          && request.resource.data.mode == resource.data.mode
+          && request.resource.data.matchId == null
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeen'])
+          && request.resource.data.lastSeen == request.time
+        )
+        ||
+        (
+          resource.data.status == 'waiting'
+          && request.resource.data.status == 'matched'
+          && request.resource.data.uid == uid
+          && request.resource.data.mode == resource.data.mode
+          && validMode(request.resource.data.mode)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'matchId', 'matchedAt'])
+          && request.resource.data.matchedAt == request.time
+          && existsAfter(/databases/$(database)/documents/matches/$(request.resource.data.matchId))
+          && request.auth.uid in getAfter(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.playerIds
+          && uid in getAfter(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.playerIds
+          && getAfter(/databases/$(database)/documents/matches/$(request.resource.data.matchId)).data.mode == request.resource.data.mode
+        )
+      );
+
+      allow delete: if signedIn() && request.auth.uid == uid;
+    }
+
+    match /matches/{matchId} {
+      allow get: if isPlayer(matchId);
+      allow list: if false;
+
+      allow create: if signedIn()
+        && request.resource.data.keys().hasAll(['mode', 'status', 'playerIds', 'players', 'createdAt', 'durationSeconds'])
+        && request.resource.data.keys().hasOnly(['mode', 'status', 'playerIds', 'players', 'createdAt', 'durationSeconds'])
+        && validMode(request.resource.data.mode)
+        && request.resource.data.status == 'active'
+        && request.resource.data.playerIds is list
+        && (request.resource.data.playerIds.size() == 2 || request.resource.data.playerIds.size() == 4)
+        && request.resource.data.playerIds.hasAny([request.auth.uid])
+        && request.resource.data.playerIds[0] != request.resource.data.playerIds[1]
+        && request.resource.data.players is list
+        && request.resource.data.players.size() == request.resource.data.playerIds.size()
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.durationSeconds == 180
+        && queueClaimedBy(matchId, request.resource.data.playerIds[0], request.resource.data.mode)
+        && queueClaimedBy(matchId, request.resource.data.playerIds[1], request.resource.data.mode)
+        && (
+          request.resource.data.playerIds.size() == 2
+          || (
+            request.resource.data.playerIds[0] != request.resource.data.playerIds[2]
+            && request.resource.data.playerIds[0] != request.resource.data.playerIds[3]
+            && request.resource.data.playerIds[1] != request.resource.data.playerIds[2]
+            && request.resource.data.playerIds[1] != request.resource.data.playerIds[3]
+            && request.resource.data.playerIds[2] != request.resource.data.playerIds[3]
+            && queueClaimedBy(matchId, request.resource.data.playerIds[2], request.resource.data.mode)
+            && queueClaimedBy(matchId, request.resource.data.playerIds[3], request.resource.data.mode)
+          )
+        );
+
+      match /scores/{uid} {
+        allow get, list: if isPlayer(matchId);
+
+        allow create: if isPlayer(matchId)
+          && request.auth.uid == uid
+          && request.resource.data.keys().hasAll(['hits', 'updatedAt'])
+          && request.resource.data.keys().hasOnly(['hits', 'updatedAt'])
+          && request.resource.data.hits is int
+          && request.resource.data.hits >= 0
+          && request.resource.data.hits <= 10000
+          && request.resource.data.updatedAt == request.time;
+
+        allow update: if isPlayer(matchId)
+          && request.auth.uid == uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['hits', 'updatedAt'])
+          && request.resource.data.hits is int
+          && request.resource.data.hits >= resource.data.hits
+          && request.resource.data.hits <= resource.data.hits + 10
+          && request.resource.data.updatedAt == request.time;
+
+        allow delete: if false;
+      }
     }
   }
 }

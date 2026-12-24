@@ -322,9 +322,9 @@ function WeaponPreview({ weapon, presentation }: { weapon: WeaponDefinition; pre
     let active = true
     setWeaponStatus('loading')
     const scene = new THREE.Scene()
-    const camera = new THREE.PerspectiveCamera(44, 1, 0.01, 20)
-    camera.position.set(0, 0, 0)
-    camera.lookAt(0, 0, -1)
+    const camera = new THREE.PerspectiveCamera(presentation === 'loadout' ? 42 : 44, 1, 0.01, 100)
+    camera.position.set(0, 0, presentation === 'loadout' ? 4.8 : 0)
+    camera.lookAt(0, 0, presentation === 'loadout' ? 0 : -1)
 
     let renderer: THREE.WebGLRenderer
     try {
@@ -348,15 +348,24 @@ function WeaponPreview({ weapon, presentation }: { weapon: WeaponDefinition; pre
     scene.add(rimLight)
 
     const resize = () => {
-      const width = canvas.clientWidth
-      const height = canvas.clientHeight
-      if (!width || !height) return
+      const container = canvas.parentElement?.getBoundingClientRect()
+      const width = Math.round(container?.width || canvas.getBoundingClientRect().width)
+      const height = Math.round(container?.height || canvas.getBoundingClientRect().height)
+      if (width < 1 || height < 1) return
       renderer.setSize(width, height, false)
       camera.aspect = width / height
       camera.updateProjectionMatrix()
+      scene.updateMatrixWorld(true)
       renderer.render(scene, camera)
     }
+    const resizeObserver = typeof ResizeObserver !== 'undefined' && canvas.parentElement
+      ? new ResizeObserver(resize)
+      : null
+    resizeObserver?.observe(canvas.parentElement ?? canvas)
     window.addEventListener('resize', resize)
+    requestAnimationFrame(() => {
+      if (active) resize()
+    })
 
     const loader = new FBXLoader()
     loader.load(weapon.path, model => {
@@ -366,15 +375,23 @@ function WeaponPreview({ weapon, presentation }: { weapon: WeaponDefinition; pre
         })
         return
       }
-      const bounds = new THREE.Box3().setFromObject(model)
-      const size = bounds.getSize(new THREE.Vector3())
-      const center = bounds.getCenter(new THREE.Vector3())
-      model.position.sub(center)
-      const previewLength = presentation === 'arena' ? 1.36 : 2.2
-      model.scale.setScalar(previewLength / Math.max(size.x, size.y, size.z))
+      model.position.set(0, 0, 0)
+      model.scale.setScalar(1)
       model.rotation.order = 'ZYX'
       model.rotation.y = Math.PI / 2
       model.rotation.z = presentation === 'arena' ? 2.32 : -0.12
+      model.updateMatrixWorld(true)
+      const bounds = new THREE.Box3().setFromObject(model)
+      const size = bounds.getSize(new THREE.Vector3())
+      const center = bounds.getCenter(new THREE.Vector3())
+      const longestSide = Math.max(size.x, size.y, size.z)
+      if (!Number.isFinite(longestSide) || longestSide <= 0) {
+        setWeaponStatus('failed')
+        return
+      }
+      const scale = (presentation === 'arena' ? 1.36 : 3.2) / longestSide
+      model.scale.setScalar(scale)
+      model.position.copy(center).multiplyScalar(-scale)
       model.traverse(node => {
         if (!(node instanceof THREE.Mesh)) return
         node.renderOrder = 2
@@ -390,8 +407,7 @@ function WeaponPreview({ weapon, presentation }: { weapon: WeaponDefinition; pre
       })
 
       const mount = new THREE.Group()
-      mount.position.set(0, presentation === 'arena' ? -0.42 : 0, presentation === 'arena' ? -1.28 : -3.2)
-      if (presentation === 'arena') mount.position.x = 0.4
+      if (presentation === 'arena') mount.position.set(0.4, -0.42, -1.28)
       mount.add(model)
       scene.add(mount)
       setWeaponStatus('ready')
@@ -404,6 +420,7 @@ function WeaponPreview({ weapon, presentation }: { weapon: WeaponDefinition; pre
     return () => {
       active = false
       window.removeEventListener('resize', resize)
+      resizeObserver?.disconnect()
       scene.traverse(node => {
         if (!(node instanceof THREE.Mesh)) return
         node.geometry.dispose()

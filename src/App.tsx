@@ -401,7 +401,10 @@ function PracticeArena({ onExit }: { onExit: () => void }) {
   const [remaining, setRemaining] = useState(180)
   const [finished, setFinished] = useState(false)
   const [paused, setPaused] = useState(false)
-  const [aiming, setAiming] = useState(false)
+  const [gyroEnabled, setGyroEnabled] = useState(false)
+  const [gyroStatus, setGyroStatus] = useState<'off' | 'connecting' | 'active' | 'denied' | 'unavailable'>('off')
+  const [aimPoint, setAimPoint] = useState({ x: 50, y: 50 })
+  const orientationBaselineRef = useRef<{ horizontal: number; vertical: number } | null>(null)
   const [notice, setNotice] = useState('')
 
   useEffect(() => {
@@ -438,6 +441,62 @@ function PracticeArena({ onExit }: { onExit: () => void }) {
   }, [])
 
   useEffect(() => {
+    if (!gyroEnabled) return
+
+    let receivedReading = false
+    let sensorTimeout: number | undefined
+    const getScreenAngle = () => {
+      const angle = window.screen.orientation?.angle
+        ?? (window as Window & { orientation?: number }).orientation
+        ?? 0
+      return ((angle % 360) + 360) % 360
+    }
+    const resetCalibration = () => {
+      orientationBaselineRef.current = null
+      setAimPoint({ x: 50, y: 50 })
+    }
+    const handleOrientation = (event: DeviceOrientationEvent) => {
+      if (event.beta === null || event.gamma === null) return
+
+      receivedReading = true
+      if (sensorTimeout !== undefined) window.clearTimeout(sensorTimeout)
+      setGyroStatus('active')
+
+      const angle = getScreenAngle() * Math.PI / 180
+      const horizontal = event.gamma * Math.cos(angle) + event.beta * Math.sin(angle)
+      const vertical = event.beta * Math.cos(angle) - event.gamma * Math.sin(angle)
+      if (!orientationBaselineRef.current) {
+        orientationBaselineRef.current = { horizontal, vertical }
+        return
+      }
+
+      const delta = (value: number, baseline: number) => ((value - baseline + 540) % 360) - 180
+      const nextX = Math.max(8, Math.min(92, 50 + delta(horizontal, orientationBaselineRef.current.horizontal) * 2))
+      const nextY = Math.max(14, Math.min(86, 50 + delta(vertical, orientationBaselineRef.current.vertical) * 2))
+      setAimPoint(current => ({
+        x: current.x + (nextX - current.x) * 0.38,
+        y: current.y + (nextY - current.y) * 0.38,
+      }))
+    }
+
+    window.addEventListener('deviceorientation', handleOrientation)
+    window.screen.orientation?.addEventListener('change', resetCalibration)
+    sensorTimeout = window.setTimeout(() => {
+      if (!receivedReading) {
+        setGyroEnabled(false)
+        setGyroStatus('unavailable')
+        setNotice('GYRO SENSOR NOT DETECTED')
+      }
+    }, 3000)
+
+    return () => {
+      if (sensorTimeout !== undefined) window.clearTimeout(sensorTimeout)
+      window.removeEventListener('deviceorientation', handleOrientation)
+      window.screen.orientation?.removeEventListener('change', resetCalibration)
+    }
+  }, [gyroEnabled])
+
+  useEffect(() => {
     if (finished || paused || (!cameraReady && !cameraUnavailable)) return
     const timer = window.setInterval(() => {
       setRemaining(current => Math.max(current - 1, 0))
@@ -449,6 +508,49 @@ function PracticeArena({ onExit }: { onExit: () => void }) {
     if (remaining === 0) setFinished(true)
   }, [remaining])
 
+  const toggleGyroAim = async () => {
+    if (gyroEnabled) {
+      orientationBaselineRef.current = null
+      setGyroEnabled(false)
+      setGyroStatus('off')
+      setNotice('GYRO AIM OFF')
+      return
+    }
+
+    if (!window.isSecureContext) {
+      setGyroStatus('unavailable')
+      setNotice('GYRO AIM REQUIRES HTTPS')
+      return
+    }
+    if (typeof window.DeviceOrientationEvent === 'undefined') {
+      setGyroStatus('unavailable')
+      setNotice('DEVICE ORIENTATION IS NOT SUPPORTED')
+      return
+    }
+
+    try {
+      const orientationApi = window.DeviceOrientationEvent as typeof DeviceOrientationEvent & {
+        requestPermission?: () => Promise<'granted' | 'denied'>
+      }
+      if (orientationApi.requestPermission) {
+        const permission = await orientationApi.requestPermission()
+        if (permission !== 'granted') {
+          setGyroStatus('denied')
+          setNotice('MOTION PERMISSION DENIED')
+          return
+        }
+      }
+      orientationBaselineRef.current = null
+      setAimPoint({ x: 50, y: 50 })
+      setGyroStatus('connecting')
+      setGyroEnabled(true)
+      setNotice('GYRO READY // MOVE TO AIM')
+    } catch {
+      setGyroStatus('denied')
+      setNotice('MOTION PERMISSION DENIED')
+    }
+  }
+
   const fire = () => {
     if (finished || paused) return
     if (ammo === 0) {
@@ -456,6 +558,18 @@ function PracticeArena({ onExit }: { onExit: () => void }) {
       return
     }
     setAmmo(current => Math.max(current - 1, 0))
+
+    if (gyroEnabled) {
+      const targetX = Number.parseFloat(target.left)
+      const targetY = Number.parseFloat(target.top)
+      const dx = (aimPoint.x - targetX) * window.innerWidth / 100
+      const dy = (aimPoint.y - targetY) * window.innerHeight / 100
+      if (Math.hypot(dx, dy) > 40) {
+        setNotice('SHOT MISSED // ALIGN RETICLE')
+        return
+      }
+    }
+
     setScore(current => current + 1)
     setTarget(createPracticeTarget())
     setNotice('')
@@ -470,9 +584,12 @@ function PracticeArena({ onExit }: { onExit: () => void }) {
   }
 
   const timeLabel = `${String(Math.floor(remaining / 60)).padStart(2, '0')}:${String(remaining % 60).padStart(2, '0')}`
+  const targetDx = (aimPoint.x - Number.parseFloat(target.left)) * window.innerWidth / 100
+  const targetDy = (aimPoint.y - Number.parseFloat(target.top)) * window.innerHeight / 100
+  const targetLocked = gyroEnabled && Math.hypot(targetDx, targetDy) <= 40
 
   return (
-    <main className={`app-shell practice-shell ${cameraReady ? 'camera-ready' : ''} ${aiming ? 'is-aiming' : ''}`}>
+    <main className={`app-shell practice-shell ${cameraReady ? 'camera-ready' : ''} ${gyroEnabled ? 'is-aiming' : ''}`}>
       <video ref={videoRef} className="practice-video" autoPlay muted playsInline aria-hidden="true" />
       <div className="practice-scrim" />
       <WeaponOverlay />
@@ -484,7 +601,12 @@ function PracticeArena({ onExit }: { onExit: () => void }) {
           <div className="fps-time"><strong>{timeLabel}</strong><small>MISSION TIME</small></div>
         </div>
         <div className="fps-objective"><small>OBJECTIVE // TARGET HUNT</small><strong>TARGET DOWN <span>·</span> RAVEN</strong></div>
-        <div className="fps-camera-state"><span className={cameraReady ? 'live-dot' : 'idle-dot'} />{cameraReady ? 'CAMERA LIVE' : cameraUnavailable ? 'CAMERA OFFLINE' : 'CONNECTING'}</div>
+        <div className="fps-status-stack">
+          <div className="fps-camera-state"><span className={cameraReady ? 'live-dot' : 'idle-dot'} />{cameraReady ? 'CAMERA LIVE' : cameraUnavailable ? 'CAMERA OFFLINE' : 'CONNECTING'}</div>
+          <small className={`fps-gyro-state gyro-${gyroStatus}`} aria-live="polite">
+            {gyroStatus === 'active' ? 'GYRO ON' : gyroStatus === 'connecting' ? 'SENSOR SETUP' : gyroStatus === 'denied' ? 'MOTION BLOCKED' : gyroStatus === 'unavailable' ? 'GYRO UNAVAILABLE' : 'GYRO OFF'}
+          </small>
+        </div>
       </header>
       {!cameraReady && (
         <div className="fps-camera-note" role="status">
@@ -497,7 +619,7 @@ function PracticeArena({ onExit }: { onExit: () => void }) {
         <div className="fps-ammo-meter"><span style={{ height: `${(ammo / 7) * 100}%` }} /></div>
         <div className="fps-hit-count"><strong>{String(score).padStart(2, '0')}</strong><small>HITS</small></div>
       </aside>
-      <div className="fps-reticle" aria-hidden="true"><Crosshair size={24} strokeWidth={1.4} /></div>
+      <div className={`fps-reticle ${targetLocked ? 'target-locked' : ''}`} style={{ left: `${aimPoint.x}%`, top: `${aimPoint.y}%` }} aria-hidden="true"><Crosshair size={24} strokeWidth={1.4} /></div>
       {!finished && !paused && (
         <button
           className="practice-target fps-target"
@@ -507,8 +629,13 @@ function PracticeArena({ onExit }: { onExit: () => void }) {
         ><span /></button>
       )}
       <div className="fps-controls">
-        <button className={`fps-control fps-aim ${aiming ? 'active' : ''}`} onClick={() => setAiming(current => !current)} aria-pressed={aiming}>
-          <Crosshair size={24} /><span>{aiming ? 'AIM ON' : 'AIM'}</span>
+        <button
+          className={`fps-control fps-aim ${gyroEnabled ? 'active' : ''}`}
+          onClick={() => void toggleGyroAim()}
+          aria-pressed={gyroEnabled}
+          aria-label={gyroEnabled ? 'Disable gyro aiming' : 'Enable gyro aiming'}
+        >
+          <Crosshair size={24} /><span>{gyroEnabled ? 'GYRO ON' : gyroStatus === 'denied' ? 'RETRY' : 'GYRO AIM'}</span>
         </button>
         <button className="fps-control fps-reload" onClick={reload} disabled={ammo >= 7 || reserve === 0 || finished} aria-label="Reload weapon">
           <RotateCw size={22} /><span>RELOAD</span>

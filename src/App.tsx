@@ -14,6 +14,7 @@ import {
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signOut,
   updateProfile,
 } from 'firebase/auth'
 
@@ -57,6 +58,41 @@ const navItems = [
   { id: 'ranked', label: 'Leaderboard', icon: Trophy },
 ]
 
+type PracticeStats = { runs: number; totalHits: number; bestRun: number }
+
+function practiceStatsKey() {
+  const userId = auth?.currentUser?.uid
+  return userId ? `photon.practiceStats.${userId}` : 'photon.practiceStats.guest'
+}
+
+function readPracticeStats(): PracticeStats {
+  const empty: PracticeStats = { runs: 0, totalHits: 0, bestRun: 0 }
+  try {
+    const saved = window.localStorage.getItem(practiceStatsKey())
+    if (!saved) return empty
+    const parsed: unknown = JSON.parse(saved)
+    if (typeof parsed !== 'object' || parsed === null) return empty
+    const value = parsed as Partial<PracticeStats>
+    const integer = (number: unknown) => typeof number === 'number' && Number.isFinite(number) ? Math.max(0, Math.floor(number)) : 0
+    return { runs: integer(value.runs), totalHits: integer(value.totalHits), bestRun: integer(value.bestRun) }
+  } catch {
+    return empty
+  }
+}
+
+function recordPracticeRun(hits: number) {
+  const stats = readPracticeStats()
+  try {
+    window.localStorage.setItem(practiceStatsKey(), JSON.stringify({
+      runs: stats.runs + 1,
+      totalHits: stats.totalHits + hits,
+      bestRun: Math.max(stats.bestRun, hits),
+    }))
+  } catch {
+    // Practice continues if browser storage is unavailable.
+  }
+}
+
 function Splash({ onDone }: { onDone: () => void }) {
   useEffect(() => {
     const timer = window.setTimeout(onDone, 2600)
@@ -77,7 +113,7 @@ function Splash({ onDone }: { onDone: () => void }) {
   )
 }
 
-function Auth({ onLogin }: { onLogin: () => void }) {
+function Auth({ onLogin }: { onLogin: (displayName: string) => void }) {
   const [mode, setMode] = useState<'login' | 'register' | 'reset'>('login')
   const [username, setUsername] = useState('')
   const [email, setEmail] = useState('')
@@ -116,10 +152,10 @@ function Auth({ onLogin }: { onLogin: () => void }) {
       } else if (mode === 'register') {
         const result = await createUserWithEmailAndPassword(auth, email, password)
         await updateProfile(result.user, { displayName: username.trim() })
-        onLogin()
+        onLogin(username.trim())
       } else {
-        await signInWithEmailAndPassword(auth, email, password)
-        onLogin()
+        const result = await signInWithEmailAndPassword(auth, email, password)
+        onLogin(result.user.displayName?.trim() || email.split('@')[0])
       }
     } catch (caught) {
       const code = typeof caught === 'object' && caught !== null && 'code' in caught
@@ -150,8 +186,8 @@ function Auth({ onLogin }: { onLogin: () => void }) {
     setBusy(true)
     setError('')
     try {
-      await signInWithPopup(auth, new GoogleAuthProvider())
-      onLogin()
+      const result = await signInWithPopup(auth, new GoogleAuthProvider())
+      onLogin(result.user.displayName?.trim() || result.user.email?.split('@')[0] || 'PHOTON_X')
     } catch (caught) {
       const code = typeof caught === 'object' && caught !== null && 'code' in caught
         ? String(caught.code)
@@ -237,8 +273,9 @@ function Topbar({ onProfile }: { onProfile: () => void }) {
   )
 }
 
-function Lobby({ onProfile, onLoadout, onPractice }: { onProfile: () => void; onLoadout: () => void; onPractice: () => void }) {
+function Lobby({ onProfile, onLoadout, onPractice, playerName }: { onProfile: () => void; onLoadout: () => void; onPractice: () => void; playerName: string }) {
   const [activeMode, setActiveMode] = useState('Target Hunt')
+  const initials = playerName.trim().split(/\s+/).filter(Boolean).slice(0, 2).map(part => part[0]).join('').toUpperCase() || 'PX'
   const modes = [
     { name: 'Team Deathmatch', icon: Users, available: false },
     { name: 'Free For All', icon: Crosshair, available: false },
@@ -257,8 +294,8 @@ function Lobby({ onProfile, onLoadout, onPractice }: { onProfile: () => void; on
         </aside>
         <section className="main-stage">
           <motion.div className="player-strip" initial={{ y: -12, opacity: 0 }} animate={{ y: 0, opacity: 1 }}>
-            <div className="avatar">PX</div>
-            <div className="player-copy"><small>LEVEL 18 // COMMANDER</small><strong>PHOTON_X</strong></div>
+            <div className="avatar">{initials}</div>
+            <div className="player-copy"><small>OPERATOR // ACTIVE</small><strong>{playerName}</strong></div>
             <div className="xp"><div className="xp-meta"><span>XP</span><span>68%</span></div><div className="xp-track"><span /></div></div>
           </motion.div>
           <motion.div className="hero-action" initial={{ scale: .98, opacity: 0 }} animate={{ scale: 1, opacity: 1 }}>
@@ -545,6 +582,7 @@ function PracticeArena({ weapon, onExit }: { weapon: WeaponDefinition; onExit: (
   const [aimPoint, setAimPoint] = useState({ x: 50, y: 50 })
   const orientationBaselineRef = useRef<{ horizontal: number; vertical: number } | null>(null)
   const [notice, setNotice] = useState('')
+  const sessionRecordedRef = useRef(false)
 
   useEffect(() => {
     let active = true
@@ -646,6 +684,12 @@ function PracticeArena({ weapon, onExit }: { weapon: WeaponDefinition; onExit: (
   useEffect(() => {
     if (remaining === 0) setFinished(true)
   }, [remaining])
+
+  useEffect(() => {
+    if (!finished || sessionRecordedRef.current) return
+    sessionRecordedRef.current = true
+    recordPracticeRun(score)
+  }, [finished, score])
 
   const toggleGyroAim = async () => {
     if (gyroEnabled) {
@@ -803,20 +847,106 @@ function PracticeArena({ weapon, onExit }: { weapon: WeaponDefinition; onExit: (
   )
 }
 
-function Profile({ onBack }: { onBack: () => void }) {
+function Profile({ displayName, equippedWeaponName, onNameChange, onBack, onSignOut }: {
+  displayName: string
+  equippedWeaponName: string
+  onNameChange: (displayName: string) => void
+  onBack: () => void
+  onSignOut: () => void
+}) {
+  const user = auth?.currentUser ?? null
+  const [draftName, setDraftName] = useState(displayName)
+  const [feedback, setFeedback] = useState<{ tone: 'success' | 'error'; text: string } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [stats] = useState(readPracticeStats)
+
+  useEffect(() => setDraftName(displayName), [displayName])
+
+  const saveProfile = async (event: FormEvent) => {
+    event.preventDefault()
+    const nextName = draftName.trim()
+    if (!nextName) {
+      setFeedback({ tone: 'error', text: 'Enter a display name.' })
+      return
+    }
+    if (!user) {
+      setFeedback({ tone: 'error', text: 'Sign in again to update this profile.' })
+      return
+    }
+
+    setBusy(true)
+    setFeedback(null)
+    try {
+      await updateProfile(user, { displayName: nextName })
+      onNameChange(nextName)
+      setFeedback({ tone: 'success', text: 'Profile updated.' })
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : 'Profile update failed.'
+      setFeedback({ tone: 'error', text: message.replace('Firebase:', '').trim() })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleSignOut = async () => {
+    setBusy(true)
+    setFeedback(null)
+    try {
+      if (auth) await signOut(auth)
+      onSignOut()
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : 'Sign out failed.'
+      setFeedback({ tone: 'error', text: message.replace('Firebase:', '').trim() })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const initials = displayName.trim().split(/\s+/).filter(Boolean).slice(0, 2).map(part => part[0]).join('').toUpperCase() || 'PX'
+
   return (
-    <div className="app-shell">
-      <Topbar onProfile={() => onBack()} />
+    <div className="app-shell profile-shell">
+      <Topbar onProfile={onBack} />
       <main className="profile-layout">
-        <button className="text-button" onClick={onBack}>← RETURN TO LOBBY</button>
-        <div className="profile-card" style={{ marginTop: 14 }}>
-          <div className="avatar profile-avatar">PX</div>
-          <div><small style={{ color: '#62d7ef' }}>OPERATOR // 7F2-8K</small><h1>PHOTON_X</h1><p>LEVEL 18 // NOVA DIVISION</p></div>
+        <div className="profile-heading-row">
+          <button className="text-button profile-back" onClick={onBack}>← RETURN TO LOBBY</button>
+          <span>PLAYER // PROFILE</span>
         </div>
-        <div className="stats-grid">
-          {[['142','MATCHES'],['91','WINS'],['68.4%','ACCURACY'],['1,284','ELIMINATIONS']].map(([value,label]) =>
-            <div className="stat" key={label}><strong>{value}</strong><span>{label}</span></div>
-          )}
+        <section className="profile-card">
+          <div className="avatar profile-avatar">
+            {user?.photoURL ? <img src={user.photoURL} alt={`${displayName} avatar`} /> : <span>{initials}</span>}
+          </div>
+          <div className="profile-identity">
+            <small>OPERATOR ACCOUNT</small>
+            <h1>{displayName}</h1>
+            <p>{user?.email ?? 'Firebase account not available'}</p>
+          </div>
+          <span className={`profile-verified ${user?.emailVerified ? 'verified' : ''}`}>{user?.emailVerified ? 'EMAIL VERIFIED' : 'PLAYER PROFILE'}</span>
+        </section>
+        <form className="profile-edit-card" onSubmit={saveProfile}>
+          <div className="profile-section-heading"><div><small>IDENTITY</small><h2>Operator details</h2></div><span>ACCOUNT SYNC</span></div>
+          <label htmlFor="profile-display-name">Display name</label>
+          <div className="profile-edit-row">
+            <input id="profile-display-name" value={draftName} onChange={event => setDraftName(event.target.value)} maxLength={32} autoComplete="nickname" />
+            <button className="profile-save" type="submit" disabled={busy || draftName.trim() === displayName.trim()}>{busy ? 'SAVING...' : 'SAVE PROFILE'}</button>
+          </div>
+          {feedback && <p className={`profile-feedback ${feedback.tone}`} role="status">{feedback.text}</p>}
+        </form>
+        <section className="profile-stats-section" aria-label="Practice statistics">
+          <div className="profile-section-heading"><div><small>FIELD RECORD</small><h2>Practice stats</h2></div><span>SAVED ON THIS DEVICE</span></div>
+          <div className="stats-grid">
+            {[
+              [String(stats.runs), 'PRACTICE RUNS'],
+              [String(stats.totalHits), 'TARGET HITS'],
+              [String(stats.bestRun), 'BEST RUN'],
+              [equippedWeaponName, 'EQUIPPED'],
+            ].map(([value, label]) => (
+              <div className={`stat ${label === 'EQUIPPED' ? 'stat-weapon' : ''}`} key={label}><strong>{value}</strong><span>{label}</span></div>
+            ))}
+          </div>
+        </section>
+        <div className="profile-actions">
+          <button className="profile-signout" onClick={() => void handleSignOut()} disabled={busy}>{busy ? 'PLEASE WAIT...' : 'SIGN OUT'}</button>
         </div>
       </main>
     </div>
@@ -825,8 +955,19 @@ function Profile({ onBack }: { onBack: () => void }) {
 
 export default function App() {
   const [screen, setScreen] = useState<Screen>('splash')
+  const [operatorName, setOperatorName] = useState('PHOTON_X')
   const [equippedWeaponId, setEquippedWeaponId] = useState<string>(readEquippedWeaponId)
   const equippedWeapon = WEAPON_LOADOUT.find(weapon => weapon.id === equippedWeaponId) ?? WEAPON_LOADOUT[0]
+
+  const enterLobby = (name: string) => {
+    setOperatorName(name || 'PHOTON_X')
+    setScreen('lobby')
+  }
+
+  const leaveAccount = () => {
+    setOperatorName('PHOTON_X')
+    setScreen('auth')
+  }
 
   const equipWeapon = (weaponId: string) => {
     setEquippedWeaponId(weaponId)
@@ -840,11 +981,11 @@ export default function App() {
   return (
     <AnimatePresence mode="wait">
       {screen === 'splash' && <Splash key="splash" onDone={() => setScreen('auth')} />}
-      {screen === 'auth' && <Auth key="auth" onLogin={() => setScreen('lobby')} />}
-      {screen === 'lobby' && <Lobby key="lobby" onProfile={() => setScreen('profile')} onLoadout={() => setScreen('loadout')} onPractice={() => setScreen('arena')} />}
+      {screen === 'auth' && <Auth key="auth" onLogin={enterLobby} />}
+      {screen === 'lobby' && <Lobby key="lobby" playerName={operatorName} onProfile={() => setScreen('profile')} onLoadout={() => setScreen('loadout')} onPractice={() => setScreen('arena')} />}
       {screen === 'loadout' && <Loadout key="loadout" equippedWeaponId={equippedWeaponId} onEquip={equipWeapon} onBack={() => setScreen('lobby')} onPractice={() => setScreen('arena')} onProfile={() => setScreen('profile')} />}
       {screen === 'arena' && <PracticeArena key="arena" weapon={equippedWeapon} onExit={() => setScreen('lobby')} />}
-      {screen === 'profile' && <Profile key="profile" onBack={() => setScreen('lobby')} />}
+      {screen === 'profile' && <Profile key="profile" displayName={operatorName} equippedWeaponName={equippedWeapon.name} onNameChange={setOperatorName} onBack={() => setScreen('lobby')} onSignOut={leaveAccount} />}
     </AnimatePresence>
   )
 }

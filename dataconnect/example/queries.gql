@@ -1,0 +1,109 @@
+mutation CreateUser {
+  user_insert(data: {id_expr: "auth.uid", email: "test@example.com", role: "PHOTOGRAPHER"})
+}
+
+mutation UpdateUser($name: String) @auth(level: USER) {
+  user_update(key: {id_expr: "auth.uid"}, data: {name: $name})
+}
+
+mutation DeleteUser @auth(level: USER) {
+  user_delete(key: {id_expr: "auth.uid"})
+}
+
+query GetCurrentUser @auth(level: USER) {
+  user(key: {id_expr: "auth.uid"}) {
+    email name role
+  }
+}
+
+query ListAllUsers @auth(level: PUBLIC, insecureReason: "Publicly listing photographers is required for booking.") {
+  users {
+    name role avatarUrl
+  }
+}
+
+mutation CreateGallery($title: String!, $status: String!) @auth(level: USER) {
+  gallery_insert(data: {title: $title, status: $status, photographerId_expr: "auth.uid"})
+}
+
+mutation UpdateGallery($id: UUID!, $title: String) @auth(level: USER) {
+  gallery_update(key: {id: $id}, data: {title: $title})
+}
+
+mutation DeleteGallery($id: UUID!) @auth(level: USER) {
+  gallery_delete(key: {id: $id})
+}
+
+query GetGallery($id: UUID!) @auth(level: PUBLIC, insecureReason: "Galleries are publicly viewable.") {
+  gallery(id: $id) {
+    title description eventDate
+  }
+}
+
+query ListGalleries @auth(level: PUBLIC, insecureReason: "Galleries are publicly viewable.") {
+  galleries {
+    title status
+  }
+}
+
+mutation CreatePhoto($galleryId: UUID!, $imageUrl: String!) @auth(level: USER) {
+  photo_insert(data: {galleryId: $galleryId, imageUrl: $imageUrl, status: "ACTIVE"})
+}
+
+mutation UpdatePhoto($id: UUID!, $caption: String) @auth(level: USER) {
+  photo_update(key: {id: $id}, data: {caption: $caption})
+}
+
+mutation DeletePhoto($id: UUID!) @auth(level: USER) {
+  photo_delete(key: {id: $id})
+}
+
+query GetPhoto($id: UUID!) @auth(level: PUBLIC, insecureReason: "Photos are publicly viewable.") {
+  photo(id: $id) {
+    imageUrl caption
+  }
+}
+
+query ListPhotosByGallery($galleryId: UUID!) @auth(level: PUBLIC, insecureReason: "Photos are publicly viewable.") {
+  photos(where: {galleryId: {eq: $galleryId}}) {
+    imageUrl
+  }
+}
+
+mutation CreateComment($photoId: UUID!, $text: String!) @auth(level: USER) {
+  comment_insert(data: {photoId: $photoId, text: $text, userId_expr: "auth.uid", createdAt_time: {now: true}})
+}
+
+mutation DeleteComment($id: UUID!) @auth(level: USER) {
+  comment_delete(key: {id: $id})
+}
+
+query ListComments($photoId: UUID!) @auth(level: PUBLIC, insecureReason: "Comments are public.") {
+  comments(where: {photoId: {eq: $photoId}}) {
+    text createdAt
+  }
+}
+
+mutation CreateBooking($photographerId: UUID!, $date: Date!) @auth(level: USER) {
+  booking_insert(data: {photographerId: $photographerId, clientId_expr: "auth.uid", bookingDate: $date, status: "PENDING"})
+}
+
+mutation UpdateBookingStatus($id: UUID!, $status: String!) @auth(level: USER) {
+  booking_update(key: {id: $id}, data: {status: $status})
+}
+
+mutation DeleteBooking($id: UUID!) @auth(level: USER) {
+  booking_delete(key: {id: $id})
+}
+
+query GetBooking($id: UUID!) @auth(level: USER) {
+  booking(key: {id: $id}) {
+    bookingDate status
+  }
+}
+
+query ListMyBookings @auth(level: USER) {
+  bookings(where: {clientId: {eq_expr: "auth.uid"}}) {
+    bookingDate status
+  }
+}

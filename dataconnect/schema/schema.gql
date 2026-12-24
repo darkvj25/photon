@@ -1,0 +1,38 @@
+type User @table {
+  email: String!
+  role: String!
+  name: String
+  avatarUrl: String
+}
+
+type Gallery @table {
+  title: String!
+  status: String!
+  photographer: User!
+  description: String
+  eventDate: Date
+}
+
+type Photo @table {
+  gallery: Gallery!
+  imageUrl: String!
+  status: String!
+  metadata: String
+  caption: String
+}
+
+type Comment @table {
+  photo: Photo!
+  user: User!
+  text: String!
+  createdAt: Timestamp!
+}
+
+type Booking @table {
+  photographer: User!
+  client: User!
+  bookingDate: Date!
+  status: String!
+  message: String
+  location: String
+}

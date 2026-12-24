@@ -3,7 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion'
 import * as THREE from 'three'
 import { FBXLoader } from 'three/addons/loaders/FBXLoader.js'
 import {
-  Bell, Crosshair, Diamond, Grid3X3, Home, Pause, Play, RotateCw,
+  ArrowLeft, Bell, Check, Crosshair, Diamond, Grid3X3, Home, Pause, Play, RotateCw,
   Shield, Target, Trophy, UserRound, Users, Zap,
 } from 'lucide-react'
 import './App.css'
@@ -17,7 +17,37 @@ import {
   updateProfile,
 } from 'firebase/auth'
 
-type Screen = 'splash' | 'auth' | 'lobby' | 'profile' | 'arena'
+type Screen = 'splash' | 'auth' | 'lobby' | 'loadout' | 'profile' | 'arena'
+
+type WeaponDefinition = {
+  id: string
+  name: string
+  category: string
+  path: string
+  impact: number
+  rate: number
+  control: number
+}
+
+const WEAPON_LOADOUT: WeaponDefinition[] = [
+  { id: 'rifle', name: 'Rifle', category: 'ASSAULT // PRIMARY', path: '/guns/Rifle/Rifle.fbx', impact: 76, rate: 82, control: 74 },
+  { id: 'sniper', name: 'Sniper Rifle', category: 'PRECISION // PRIMARY', path: '/guns/Sniper Rifle/Sniper rifle.fbx', impact: 96, rate: 34, control: 56 },
+  { id: 'pistol', name: 'Pistol', category: 'SIDEARM // SECONDARY', path: '/guns/Pistol/Pistol.fbx', impact: 58, rate: 70, control: 92 },
+  { id: 'long-pistol', name: 'Long Pistol', category: 'HEAVY SIDEARM', path: '/guns/Long Pistol/LongPistol.fbx', impact: 78, rate: 49, control: 68 },
+  { id: 'compact-pistol', name: 'Long Pistol (Small)', category: 'COMPACT // SIDEARM', path: '/guns/Long Pistol (Small)/LongPistol_small.fbx', impact: 51, rate: 84, control: 95 },
+  { id: 'ray-gun', name: 'Ray Gun', category: 'ENERGY // SPECIAL', path: '/guns/Ray Gun/Ray Gun.fbx', impact: 91, rate: 63, control: 72 },
+  { id: 'lightning-gun', name: 'Lightning Gun', category: 'ENERGY // HEAVY', path: '/guns/Lightning Gun/Lightning Gun.fbx', impact: 86, rate: 79, control: 59 },
+]
+
+function readEquippedWeaponId() {
+  try {
+    const saved = window.localStorage.getItem('photon.equippedWeapon')
+    if (saved && WEAPON_LOADOUT.some(weapon => weapon.id === saved)) return saved
+  } catch {
+    // Keep the default weapon when browser storage is unavailable.
+  }
+  return WEAPON_LOADOUT[0].id
+}
 
 const navItems = [
   { id: 'lobby', label: 'Lobby', icon: Home },
@@ -207,7 +237,7 @@ function Topbar({ onProfile }: { onProfile: () => void }) {
   )
 }
 
-function Lobby({ onProfile, onPractice }: { onProfile: () => void; onPractice: () => void }) {
+function Lobby({ onProfile, onLoadout, onPractice }: { onProfile: () => void; onLoadout: () => void; onPractice: () => void }) {
   const [activeMode, setActiveMode] = useState('Target Hunt')
   const modes = [
     { name: 'Team Deathmatch', icon: Users, available: false },
@@ -220,7 +250,7 @@ function Lobby({ onProfile, onPractice }: { onProfile: () => void; onPractice: (
       <main className="lobby">
         <aside className="side-nav">
           {navItems.map((item, index) => (
-            <button key={item.id} className={`nav-item ${index === 0 ? 'active' : ''}`} onClick={index === 3 ? onProfile : undefined}>
+            <button key={item.id} className={`nav-item ${index === 0 ? 'active' : ''}`} onClick={item.id === 'loadout' ? onLoadout : item.id === 'profile' ? onProfile : undefined}>
               <item.icon size={17} /><span>{item.label}</span>
             </button>
           ))}
@@ -281,7 +311,7 @@ function createPracticeTarget(): PracticeTarget {
   }
 }
 
-function WeaponOverlay() {
+function WeaponPreview({ weapon, presentation }: { weapon: WeaponDefinition; presentation: 'arena' | 'loadout' }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const [weaponStatus, setWeaponStatus] = useState<'loading' | 'ready' | 'failed'>('loading')
 
@@ -290,6 +320,7 @@ function WeaponOverlay() {
     if (!canvas) return
 
     let active = true
+    setWeaponStatus('loading')
     const scene = new THREE.Scene()
     const camera = new THREE.PerspectiveCamera(44, 1, 0.01, 20)
     camera.position.set(0, 0, 0)
@@ -328,7 +359,7 @@ function WeaponOverlay() {
     window.addEventListener('resize', resize)
 
     const loader = new FBXLoader()
-    loader.load('/guns/Rifle/Rifle.fbx', model => {
+    loader.load(weapon.path, model => {
       if (!active) {
         model.traverse(node => {
           if (node instanceof THREE.Mesh) node.geometry.dispose()
@@ -339,10 +370,11 @@ function WeaponOverlay() {
       const size = bounds.getSize(new THREE.Vector3())
       const center = bounds.getCenter(new THREE.Vector3())
       model.position.sub(center)
-      model.scale.setScalar(1.36 / Math.max(size.x, size.y, size.z))
+      const previewLength = presentation === 'arena' ? 1.36 : 2.2
+      model.scale.setScalar(previewLength / Math.max(size.x, size.y, size.z))
       model.rotation.order = 'ZYX'
       model.rotation.y = Math.PI / 2
-      model.rotation.z = 2.32
+      model.rotation.z = presentation === 'arena' ? 2.32 : -0.12
       model.traverse(node => {
         if (!(node instanceof THREE.Mesh)) return
         node.renderOrder = 2
@@ -358,7 +390,8 @@ function WeaponOverlay() {
       })
 
       const mount = new THREE.Group()
-      mount.position.set(0.4, -0.42, -1.28)
+      mount.position.set(0, presentation === 'arena' ? -0.42 : 0, presentation === 'arena' ? -1.28 : -3.2)
+      if (presentation === 'arena') mount.position.x = 0.4
       mount.add(model)
       scene.add(mount)
       setWeaponStatus('ready')
@@ -379,18 +412,107 @@ function WeaponOverlay() {
       })
       renderer.dispose()
     }
-  }, [])
+  }, [weapon.path, weapon.name, presentation])
 
   return (
     <>
-      <canvas ref={canvasRef} className="weapon-canvas" aria-hidden="true" />
-      {weaponStatus === 'loading' && <span className="weapon-status">LOADING RIFLE</span>}
-      {weaponStatus === 'failed' && <span className="weapon-status" role="status">RIFLE ASSET UNAVAILABLE</span>}
+      <canvas ref={canvasRef} className={`weapon-canvas ${presentation === 'loadout' ? 'loadout-model-canvas' : ''}`} aria-hidden="true" />
+      {weaponStatus === 'loading' && <span className="weapon-status">LOADING {weapon.name.toUpperCase()}</span>}
+      {weaponStatus === 'failed' && <span className="weapon-status" role="status">{weapon.name.toUpperCase()} ASSET UNAVAILABLE</span>}
     </>
   )
 }
 
-function PracticeArena({ onExit }: { onExit: () => void }) {
+function Loadout({
+  equippedWeaponId,
+  onEquip,
+  onBack,
+  onPractice,
+  onProfile,
+}: {
+  equippedWeaponId: string
+  onEquip: (weaponId: string) => void
+  onBack: () => void
+  onPractice: () => void
+  onProfile: () => void
+}) {
+  const [previewWeaponId, setPreviewWeaponId] = useState(equippedWeaponId)
+  const weapon = WEAPON_LOADOUT.find(item => item.id === previewWeaponId) ?? WEAPON_LOADOUT[0]
+  const isEquipped = weapon.id === equippedWeaponId
+
+  const testWeapon = () => {
+    if (!isEquipped) onEquip(weapon.id)
+    onPractice()
+  }
+
+  return (
+    <div className="app-shell loadout-shell">
+      <Topbar onProfile={onProfile} />
+      <main className="loadout-page">
+        <div className="loadout-heading">
+          <button className="loadout-back" onClick={onBack}><ArrowLeft size={16} /> LOBBY</button>
+          <div className="loadout-title"><small>ARSENAL // FIELD CONFIGURATION</small><h1>WEAPON LOADOUT</h1></div>
+          <div className="loadout-count"><small>AVAILABLE</small><strong>{String(WEAPON_LOADOUT.length).padStart(2, '0')}</strong></div>
+        </div>
+        <div className="loadout-layout">
+          <aside className="weapon-list-panel">
+            <div className="weapon-list-heading"><div><small>ARMORY</small><strong>SELECT WEAPON</strong></div><span>{String(WEAPON_LOADOUT.length).padStart(2, '0')} UNITS</span></div>
+            <div className="weapon-list">
+              {WEAPON_LOADOUT.map((item, index) => {
+                const equipped = item.id === equippedWeaponId
+                const selected = item.id === weapon.id
+                return (
+                  <button
+                    className={`weapon-select-card ${selected ? 'selected' : ''}`}
+                    key={item.id}
+                    onClick={() => setPreviewWeaponId(item.id)}
+                    aria-pressed={selected}
+                    aria-label={`${item.name}, ${item.category}${equipped ? ', currently equipped' : ''}`}
+                  >
+                    <span className="weapon-card-index">{String(index + 1).padStart(2, '0')}</span>
+                    <span className="weapon-card-copy"><strong>{item.name}</strong><small>{item.category}</small></span>
+                    {equipped ? <span className="weapon-card-equipped"><Check size={13} /> ON</span> : <span className="weapon-card-mark">›</span>}
+                  </button>
+                )
+              })}
+            </div>
+          </aside>
+          <section className="weapon-detail" aria-label={`${weapon.name} details`}>
+            <div className="weapon-detail-top"><span>PRIMARY SLOT // 01</span><span className={`weapon-state-pill ${isEquipped ? 'equipped' : ''}`}>{isEquipped ? 'CURRENTLY EQUIPPED' : 'READY TO EQUIP'}</span></div>
+            <div className="weapon-preview-stage">
+              <div className="weapon-preview-grid" aria-hidden="true" />
+              <WeaponPreview weapon={weapon} presentation="loadout" />
+              <div className="weapon-preview-index">MODEL // {String(WEAPON_LOADOUT.indexOf(weapon) + 1).padStart(2, '0')}</div>
+              <div className="weapon-preview-caption"><small>{weapon.category}</small><h2>{weapon.name}</h2><span>3D ASSET // READY</span></div>
+            </div>
+            <div className="weapon-detail-bottom">
+              <div className="weapon-stats" aria-label={`${weapon.name} game stats`}>
+                {([
+                  ['IMPACT', weapon.impact],
+                  ['RATE', weapon.rate],
+                  ['CONTROL', weapon.control],
+                ] as const).map(([label, value]) => (
+                  <div className="weapon-stat" key={label}>
+                    <div><span>{label}</span><strong>{value}</strong></div>
+                    <div className="weapon-stat-track"><i style={{ width: `${value}%` }} /></div>
+                  </div>
+                ))}
+              </div>
+              <div className="weapon-actions">
+                <button className={`weapon-equip-button ${isEquipped ? 'is-equipped' : ''}`} onClick={() => onEquip(weapon.id)} disabled={isEquipped}>
+                  {isEquipped ? <><Check size={17} /> EQUIPPED</> : 'EQUIP WEAPON'}
+                </button>
+                <button className="weapon-test-button" onClick={testWeapon}><Crosshair size={16} /> TEST IN PRACTICE</button>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+  )
+}
+
+function PracticeArena({ weapon, onExit }: { weapon: WeaponDefinition; onExit: () => void }) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const [cameraReady, setCameraReady] = useState(false)
   const [cameraUnavailable, setCameraUnavailable] = useState(false)
@@ -592,7 +714,7 @@ function PracticeArena({ onExit }: { onExit: () => void }) {
     <main className={`app-shell practice-shell ${cameraReady ? 'camera-ready' : ''} ${gyroEnabled ? 'is-aiming' : ''}`}>
       <video ref={videoRef} className="practice-video" autoPlay muted playsInline aria-hidden="true" />
       <div className="practice-scrim" />
-      <WeaponOverlay />
+      <WeaponPreview weapon={weapon} presentation="arena" />
       <header className="fps-header">
         <div className="fps-time-block">
           <button className="fps-pause" onClick={() => setPaused(current => !current)} aria-label={paused ? 'Resume mission' : 'Pause mission'}>
@@ -686,12 +808,25 @@ function Profile({ onBack }: { onBack: () => void }) {
 
 export default function App() {
   const [screen, setScreen] = useState<Screen>('splash')
+  const [equippedWeaponId, setEquippedWeaponId] = useState<string>(readEquippedWeaponId)
+  const equippedWeapon = WEAPON_LOADOUT.find(weapon => weapon.id === equippedWeaponId) ?? WEAPON_LOADOUT[0]
+
+  const equipWeapon = (weaponId: string) => {
+    setEquippedWeaponId(weaponId)
+    try {
+      window.localStorage.setItem('photon.equippedWeapon', weaponId)
+    } catch {
+      // The selected weapon still works for this session when storage is unavailable.
+    }
+  }
+
   return (
     <AnimatePresence mode="wait">
       {screen === 'splash' && <Splash key="splash" onDone={() => setScreen('auth')} />}
       {screen === 'auth' && <Auth key="auth" onLogin={() => setScreen('lobby')} />}
-      {screen === 'lobby' && <Lobby key="lobby" onProfile={() => setScreen('profile')} onPractice={() => setScreen('arena')} />}
-      {screen === 'arena' && <PracticeArena key="arena" onExit={() => setScreen('lobby')} />}
+      {screen === 'lobby' && <Lobby key="lobby" onProfile={() => setScreen('profile')} onLoadout={() => setScreen('loadout')} onPractice={() => setScreen('arena')} />}
+      {screen === 'loadout' && <Loadout key="loadout" equippedWeaponId={equippedWeaponId} onEquip={equipWeapon} onBack={() => setScreen('lobby')} onPractice={() => setScreen('arena')} onProfile={() => setScreen('profile')} />}
+      {screen === 'arena' && <PracticeArena key="arena" weapon={equippedWeapon} onExit={() => setScreen('lobby')} />}
       {screen === 'profile' && <Profile key="profile" onBack={() => setScreen('lobby')} />}
     </AnimatePresence>
   )

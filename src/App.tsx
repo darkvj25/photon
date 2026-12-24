@@ -18,7 +18,8 @@ import {
   updateProfile,
 } from 'firebase/auth'
 
-type Screen = 'splash' | 'auth' | 'lobby' | 'loadout' | 'profile' | 'arena'
+type MainScreen = 'lobby' | 'loadout' | 'missions' | 'profile' | 'leaderboard'
+type Screen = 'splash' | 'auth' | 'arena' | MainScreen
 
 type WeaponDefinition = {
   id: string
@@ -55,10 +56,12 @@ const navItems = [
   { id: 'loadout', label: 'Loadout', icon: Grid3X3 },
   { id: 'missions', label: 'Missions', icon: Target },
   { id: 'profile', label: 'Profile', icon: UserRound },
-  { id: 'ranked', label: 'Leaderboard', icon: Trophy },
-]
+  { id: 'leaderboard', label: 'Leaderboard', icon: Trophy },
+] as const
 
-type PracticeStats = { runs: number; totalHits: number; bestRun: number }
+type PracticeRun = { hits: number; completedAt: string }
+type PracticeStats = { runs: number; totalHits: number; bestRun: number; history: PracticeRun[] }
+type DailyMission = { id: string; title: string; description: string; progress: number; target: number; unit: string }
 
 function practiceStatsKey() {
   const userId = auth?.currentUser?.uid
@@ -66,7 +69,7 @@ function practiceStatsKey() {
 }
 
 function readPracticeStats(): PracticeStats {
-  const empty: PracticeStats = { runs: 0, totalHits: 0, bestRun: 0 }
+  const empty: PracticeStats = { runs: 0, totalHits: 0, bestRun: 0, history: [] }
   try {
     const saved = window.localStorage.getItem(practiceStatsKey())
     if (!saved) return empty
@@ -74,7 +77,15 @@ function readPracticeStats(): PracticeStats {
     if (typeof parsed !== 'object' || parsed === null) return empty
     const value = parsed as Partial<PracticeStats>
     const integer = (number: unknown) => typeof number === 'number' && Number.isFinite(number) ? Math.max(0, Math.floor(number)) : 0
-    return { runs: integer(value.runs), totalHits: integer(value.totalHits), bestRun: integer(value.bestRun) }
+    const history = Array.isArray(value.history)
+      ? value.history.flatMap((entry): PracticeRun[] => {
+        if (typeof entry !== 'object' || entry === null) return []
+        const run = entry as Partial<PracticeRun>
+        if (typeof run.completedAt !== 'string' || !Number.isFinite(Date.parse(run.completedAt))) return []
+        return [{ hits: integer(run.hits), completedAt: run.completedAt }]
+      }).slice(-100)
+      : []
+    return { runs: integer(value.runs), totalHits: integer(value.totalHits), bestRun: integer(value.bestRun), history }
   } catch {
     return empty
   }
@@ -82,15 +93,43 @@ function readPracticeStats(): PracticeStats {
 
 function recordPracticeRun(hits: number) {
   const stats = readPracticeStats()
+  const safeHits = Math.max(0, Math.floor(hits))
+  const history = [...stats.history, { hits: safeHits, completedAt: new Date().toISOString() }].slice(-100)
   try {
     window.localStorage.setItem(practiceStatsKey(), JSON.stringify({
       runs: stats.runs + 1,
-      totalHits: stats.totalHits + hits,
-      bestRun: Math.max(stats.bestRun, hits),
+      totalHits: stats.totalHits + safeHits,
+      bestRun: Math.max(stats.bestRun, safeHits),
+      history,
     }))
   } catch {
     // Practice continues if browser storage is unavailable.
   }
+}
+
+function localDateKey(value: string | Date) {
+  const date = value instanceof Date ? value : new Date(value)
+  if (!Number.isFinite(date.getTime())) return ''
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
+function getDailyMissions(stats: PracticeStats): DailyMission[] {
+  const today = localDateKey(new Date())
+  const runsToday = stats.history.filter(run => localDateKey(run.completedAt) === today)
+  const hitsToday = runsToday.reduce((total, run) => total + run.hits, 0)
+  const bestToday = runsToday.reduce((best, run) => Math.max(best, run.hits), 0)
+  return [
+    { id: 'daily-runs', title: 'Range regular', description: 'Complete 3 practice runs today.', progress: runsToday.length, target: 3, unit: 'runs' },
+    { id: 'daily-hits', title: 'Target sweep', description: 'Land 20 target hits today.', progress: hitsToday, target: 20, unit: 'hits' },
+    { id: 'daily-best', title: 'Sharpshooter', description: 'Score 10 or more hits in one run today.', progress: bestToday, target: 10, unit: 'hits' },
+  ]
+}
+
+function formatRunDate(value: string) {
+  const date = new Date(value)
+  return Number.isFinite(date.getTime())
+    ? new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(date)
+    : 'Unknown date'
 }
 
 function Splash({ onDone }: { onDone: () => void }) {
@@ -273,9 +312,11 @@ function Topbar({ onProfile }: { onProfile: () => void }) {
   )
 }
 
-function Lobby({ onProfile, onLoadout, onPractice, playerName }: { onProfile: () => void; onLoadout: () => void; onPractice: () => void; playerName: string }) {
+function Lobby({ onNavigate, onPractice, playerName }: { onNavigate: (screen: MainScreen) => void; onPractice: () => void; playerName: string }) {
   const [activeMode, setActiveMode] = useState('Target Hunt')
+  const [stats] = useState(readPracticeStats)
   const initials = playerName.trim().split(/\s+/).filter(Boolean).slice(0, 2).map(part => part[0]).join('').toUpperCase() || 'PX'
+  const missions = getDailyMissions(stats)
   const modes = [
     { name: 'Team Deathmatch', icon: Users, available: false },
     { name: 'Free For All', icon: Crosshair, available: false },
@@ -283,15 +324,20 @@ function Lobby({ onProfile, onLoadout, onPractice, playerName }: { onProfile: ()
   ]
   return (
     <div className="app-shell">
-      <Topbar onProfile={onProfile} />
+      <Topbar onProfile={() => onNavigate('profile')} />
       <main className="lobby">
-        <aside className="side-nav">
-          {navItems.map((item, index) => (
-            <button key={item.id} className={`nav-item ${index === 0 ? 'active' : ''}`} onClick={item.id === 'loadout' ? onLoadout : item.id === 'profile' ? onProfile : undefined}>
+        <nav className="side-nav" aria-label="Main navigation">
+          {navItems.map(item => (
+            <button
+              key={item.id}
+              className={`nav-item ${item.id === 'lobby' ? 'active' : ''}`}
+              aria-current={item.id === 'lobby' ? 'page' : undefined}
+              onClick={() => onNavigate(item.id)}
+            >
               <item.icon size={17} /><span>{item.label}</span>
             </button>
           ))}
-        </aside>
+        </nav>
         <section className="main-stage">
           <motion.div className="player-strip" initial={{ y: -12, opacity: 0 }} animate={{ y: 0, opacity: 1 }}>
             <div className="avatar">{initials}</div>
@@ -322,17 +368,20 @@ function Lobby({ onProfile, onLoadout, onPractice, playerName }: { onProfile: ()
           </div>
         </section>
         <aside className="right-panel">
-          <div className="panel-title"><span>Daily directives</span><span>06H 42M</span></div>
-          {[
-            ['20 Target hits', '14 / 20', '70'],
-            ['Win 3 matches', '1 / 3', '33'],
-            ['Accuracy 65%', '58 / 65', '89'],
-          ].map(([title, value, progress]) => (
-            <div className="mission" key={title}>
-              <div className="mission-top"><div className="mission-icon"><Shield size={15} /></div><div><strong>{title}</strong><small>{value} complete</small></div></div>
-              <div className="progress"><span style={{ width: `${progress}%` }} /></div>
-            </div>
-          ))}
+          <div className="panel-title"><span>Daily directives</span><span>LOCAL // TODAY</span></div>
+          {missions.map(mission => {
+            const progress = Math.min(mission.progress, mission.target)
+            const completion = Math.round((progress / mission.target) * 100)
+            return (
+              <button className="mission mission-link" key={mission.id} onClick={() => onNavigate('missions')}>
+                <div className="mission-top">
+                  <div className="mission-icon"><Shield size={15} /></div>
+                  <div><strong>{mission.title}</strong><small>{progress} / {mission.target} {mission.unit}</small></div>
+                </div>
+                <div className="progress"><span style={{ width: `${completion}%` }} /></div>
+              </button>
+            )
+          })}
         </aside>
       </main>
     </div>
@@ -953,6 +1002,103 @@ function Profile({ displayName, equippedWeaponName, onNameChange, onBack, onSign
   )
 }
 
+function Missions({ playerName, onBack, onPractice, onProfile }: {
+  playerName: string
+  onBack: () => void
+  onPractice: () => void
+  onProfile: () => void
+}) {
+  const [stats] = useState(readPracticeStats)
+  const missions = getDailyMissions(stats)
+  const completed = missions.filter(mission => mission.progress >= mission.target).length
+
+  return (
+    <div className="app-shell feature-shell">
+      <Topbar onProfile={onProfile} />
+      <main className="feature-page">
+        <div className="feature-heading">
+          <button className="feature-back" onClick={onBack}><ArrowLeft size={15} /> LOBBY</button>
+          <div><small>FIELD OPERATIONS // DAILY</small><h1>MISSIONS</h1></div>
+          <span className="feature-player">{playerName}</span>
+        </div>
+        <section className="missions-summary">
+          <div><small>DAILY OBJECTIVES</small><strong>{completed} / {missions.length} COMPLETE</strong></div>
+          <p>Progress updates after a practice run ends. Your objectives reset at local midnight.</p>
+        </section>
+        <div className="mission-board">
+          {missions.map(mission => {
+            const progress = Math.min(mission.progress, mission.target)
+            const completion = Math.round((progress / mission.target) * 100)
+            const isComplete = progress >= mission.target
+            return (
+              <article className={`mission-card ${isComplete ? 'complete' : ''}`} key={mission.id}>
+                <div className="mission-card-top">
+                  <span className="mission-card-icon">{isComplete ? <Check size={19} /> : <Target size={19} />}</span>
+                  <span className="mission-state">{isComplete ? 'COMPLETE' : 'IN PROGRESS'}</span>
+                </div>
+                <h2>{mission.title}</h2>
+                <p>{mission.description}</p>
+                <div className="mission-progress-meta"><span>{progress} / {mission.target} {mission.unit}</span><strong>{completion}%</strong></div>
+                <div className="mission-progress-track" role="progressbar" aria-label={mission.title} aria-valuemin={0} aria-valuemax={mission.target} aria-valuenow={progress}><span style={{ width: `${completion}%` }} /></div>
+              </article>
+            )
+          })}
+        </div>
+        <button className="feature-primary" onClick={onPractice}><Crosshair size={17} /> START PRACTICE</button>
+      </main>
+    </div>
+  )
+}
+
+function Leaderboard({ playerName, onBack, onProfile, onPractice }: {
+  playerName: string
+  onBack: () => void
+  onProfile: () => void
+  onPractice: () => void
+}) {
+  const [history] = useState(() => readPracticeStats().history)
+  const records = [...history]
+    .sort((first, second) => second.hits - first.hits || Date.parse(first.completedAt) - Date.parse(second.completedAt))
+    .slice(0, 10)
+
+  return (
+    <div className="app-shell feature-shell">
+      <Topbar onProfile={onProfile} />
+      <main className="feature-page">
+        <div className="feature-heading">
+          <button className="feature-back" onClick={onBack}><ArrowLeft size={15} /> LOBBY</button>
+          <div><small>RANGE RECORDS // PERSONAL</small><h1>LEADERBOARD</h1></div>
+          <span className="feature-player">{playerName}</span>
+        </div>
+        <section className="leaderboard-summary">
+          <Trophy size={22} />
+          <div><small>LOCAL // THIS DEVICE</small><strong>{records.length ? `${records[0].hits} HIT PERSONAL BEST` : 'NO SCORES RECORDED'}</strong></div>
+          <span>{records.length} / 10 RECORDS</span>
+        </section>
+        {records.length ? (
+          <ol className="leaderboard-list" aria-label="Personal practice leaderboard">
+            {records.map((run, index) => (
+              <li className={index === 0 ? 'top-record' : ''} key={`${run.completedAt}-${index}`}>
+                <span className="leaderboard-rank">{String(index + 1).padStart(2, '0')}</span>
+                <span className="leaderboard-operator"><strong>{playerName}</strong><small>SOLO // TARGET RANGE</small></span>
+                <span className="leaderboard-score"><strong>{run.hits}</strong><small>HITS</small></span>
+                <time dateTime={run.completedAt}>{formatRunDate(run.completedAt)}</time>
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <section className="leaderboard-empty">
+            <Trophy size={30} />
+            <h2>Your board starts here</h2>
+            <p>Complete a practice range to save your first score on this device.</p>
+            <button className="feature-primary" onClick={onPractice}><Crosshair size={17} /> START PRACTICE</button>
+          </section>
+        )}
+      </main>
+    </div>
+  )
+}
+
 export default function App() {
   const [screen, setScreen] = useState<Screen>('splash')
   const [operatorName, setOperatorName] = useState('PHOTON_X')
@@ -982,8 +1128,10 @@ export default function App() {
     <AnimatePresence mode="wait">
       {screen === 'splash' && <Splash key="splash" onDone={() => setScreen('auth')} />}
       {screen === 'auth' && <Auth key="auth" onLogin={enterLobby} />}
-      {screen === 'lobby' && <Lobby key="lobby" playerName={operatorName} onProfile={() => setScreen('profile')} onLoadout={() => setScreen('loadout')} onPractice={() => setScreen('arena')} />}
+      {screen === 'lobby' && <Lobby key="lobby" playerName={operatorName} onNavigate={setScreen} onPractice={() => setScreen('arena')} />}
       {screen === 'loadout' && <Loadout key="loadout" equippedWeaponId={equippedWeaponId} onEquip={equipWeapon} onBack={() => setScreen('lobby')} onPractice={() => setScreen('arena')} onProfile={() => setScreen('profile')} />}
+      {screen === 'missions' && <Missions key="missions" playerName={operatorName} onBack={() => setScreen('lobby')} onPractice={() => setScreen('arena')} onProfile={() => setScreen('profile')} />}
+      {screen === 'leaderboard' && <Leaderboard key="leaderboard" playerName={operatorName} onBack={() => setScreen('lobby')} onProfile={() => setScreen('profile')} onPractice={() => setScreen('arena')} />}
       {screen === 'arena' && <PracticeArena key="arena" weapon={equippedWeapon} onExit={() => setScreen('lobby')} />}
       {screen === 'profile' && <Profile key="profile" displayName={operatorName} equippedWeaponName={equippedWeapon.name} onNameChange={setOperatorName} onBack={() => setScreen('lobby')} onSignOut={leaveAccount} />}
     </AnimatePresence>

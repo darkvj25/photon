@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
+import * as THREE from 'three'
+import { FBXLoader } from 'three/addons/loaders/FBXLoader.js'
 import {
-  Bell, Camera, Crosshair, Diamond, Grid3X3, Home, Shield,
-  Target, Trophy, UserRound, Users, Zap,
+  Bell, Crosshair, Diamond, Grid3X3, Home, Pause, Play, RotateCw,
+  Shield, Target, Trophy, UserRound, Users, Zap,
 } from 'lucide-react'
 import './App.css'
 import { auth, isFirebaseConfigured } from './services/firebase'
@@ -279,14 +281,128 @@ function createPracticeTarget(): PracticeTarget {
   }
 }
 
+function WeaponOverlay() {
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const [weaponStatus, setWeaponStatus] = useState<'loading' | 'ready' | 'failed'>('loading')
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+
+    let active = true
+    const scene = new THREE.Scene()
+    const camera = new THREE.PerspectiveCamera(44, 1, 0.01, 20)
+    camera.position.set(0, 0, 0)
+    camera.lookAt(0, 0, -1)
+
+    let renderer: THREE.WebGLRenderer
+    try {
+      renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'low-power' })
+    } catch {
+      setWeaponStatus('failed')
+      return
+    }
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5))
+    renderer.setClearColor(0x000000, 0)
+    renderer.outputColorSpace = THREE.SRGBColorSpace
+    renderer.toneMapping = THREE.ACESFilmicToneMapping
+    renderer.toneMappingExposure = 1.25
+
+    scene.add(new THREE.HemisphereLight(0xe7f4ff, 0x18222c, 2.1))
+    const keyLight = new THREE.DirectionalLight(0xf5f9ff, 3.2)
+    keyLight.position.set(-2, 3, 2)
+    scene.add(keyLight)
+    const rimLight = new THREE.DirectionalLight(0x57dfff, 1.7)
+    rimLight.position.set(2, -1, 1)
+    scene.add(rimLight)
+
+    const resize = () => {
+      const width = canvas.clientWidth
+      const height = canvas.clientHeight
+      if (!width || !height) return
+      renderer.setSize(width, height, false)
+      camera.aspect = width / height
+      camera.updateProjectionMatrix()
+      renderer.render(scene, camera)
+    }
+    window.addEventListener('resize', resize)
+
+    const loader = new FBXLoader()
+    loader.load('/guns/Rifle/Rifle.fbx', model => {
+      if (!active) {
+        model.traverse(node => {
+          if (node instanceof THREE.Mesh) node.geometry.dispose()
+        })
+        return
+      }
+      const bounds = new THREE.Box3().setFromObject(model)
+      const size = bounds.getSize(new THREE.Vector3())
+      const center = bounds.getCenter(new THREE.Vector3())
+      model.position.sub(center)
+      model.scale.setScalar(1.36 / Math.max(size.x, size.y, size.z))
+      model.rotation.order = 'ZYX'
+      model.rotation.y = Math.PI / 2
+      model.rotation.z = 2.32
+      model.traverse(node => {
+        if (!(node instanceof THREE.Mesh)) return
+        node.renderOrder = 2
+        node.material = Array.isArray(node.material) ? node.material.map(material => {
+          material.side = THREE.DoubleSide
+          material.needsUpdate = true
+          return material
+        }) : node.material
+        if (!Array.isArray(node.material)) {
+          node.material.side = THREE.DoubleSide
+          node.material.needsUpdate = true
+        }
+      })
+
+      const mount = new THREE.Group()
+      mount.position.set(0.4, -0.42, -1.28)
+      mount.add(model)
+      scene.add(mount)
+      setWeaponStatus('ready')
+      resize()
+    }, undefined, () => {
+      if (active) setWeaponStatus('failed')
+    })
+
+    resize()
+    return () => {
+      active = false
+      window.removeEventListener('resize', resize)
+      scene.traverse(node => {
+        if (!(node instanceof THREE.Mesh)) return
+        node.geometry.dispose()
+        const materials = Array.isArray(node.material) ? node.material : [node.material]
+        materials.forEach(material => material.dispose())
+      })
+      renderer.dispose()
+    }
+  }, [])
+
+  return (
+    <>
+      <canvas ref={canvasRef} className="weapon-canvas" aria-hidden="true" />
+      {weaponStatus === 'loading' && <span className="weapon-status">LOADING RIFLE</span>}
+      {weaponStatus === 'failed' && <span className="weapon-status" role="status">RIFLE ASSET UNAVAILABLE</span>}
+    </>
+  )
+}
+
 function PracticeArena({ onExit }: { onExit: () => void }) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const [cameraReady, setCameraReady] = useState(false)
   const [cameraUnavailable, setCameraUnavailable] = useState(false)
   const [target, setTarget] = useState(createPracticeTarget)
   const [score, setScore] = useState(0)
-  const [remaining, setRemaining] = useState(45)
+  const [ammo, setAmmo] = useState(7)
+  const [reserve, setReserve] = useState(50)
+  const [remaining, setRemaining] = useState(180)
   const [finished, setFinished] = useState(false)
+  const [paused, setPaused] = useState(false)
+  const [aiming, setAiming] = useState(false)
+  const [notice, setNotice] = useState('')
 
   useEffect(() => {
     let active = true
@@ -322,58 +438,101 @@ function PracticeArena({ onExit }: { onExit: () => void }) {
   }, [])
 
   useEffect(() => {
-    if (finished || (!cameraReady && !cameraUnavailable)) return
+    if (finished || paused || (!cameraReady && !cameraUnavailable)) return
     const timer = window.setInterval(() => {
       setRemaining(current => Math.max(current - 1, 0))
     }, 1000)
     return () => window.clearInterval(timer)
-  }, [finished, cameraReady, cameraUnavailable])
+  }, [finished, paused, cameraReady, cameraUnavailable])
 
   useEffect(() => {
     if (remaining === 0) setFinished(true)
   }, [remaining])
 
-  const hitTarget = () => {
-    if (finished) return
+  const fire = () => {
+    if (finished || paused) return
+    if (ammo === 0) {
+      setNotice('MAG EMPTY // RELOAD')
+      return
+    }
+    setAmmo(current => Math.max(current - 1, 0))
     setScore(current => current + 1)
     setTarget(createPracticeTarget())
+    setNotice('')
   }
 
+  const reload = () => {
+    if (finished || paused || ammo >= 7 || reserve <= 0) return
+    const loaded = Math.min(7 - ammo, reserve)
+    setAmmo(current => current + loaded)
+    setReserve(current => current - loaded)
+    setNotice('')
+  }
+
+  const timeLabel = `${String(Math.floor(remaining / 60)).padStart(2, '0')}:${String(remaining % 60).padStart(2, '0')}`
+
   return (
-    <main className={`app-shell practice-shell ${cameraReady ? 'camera-ready' : ''}`}>
+    <main className={`app-shell practice-shell ${cameraReady ? 'camera-ready' : ''} ${aiming ? 'is-aiming' : ''}`}>
       <video ref={videoRef} className="practice-video" autoPlay muted playsInline aria-hidden="true" />
       <div className="practice-scrim" />
-      <header className="practice-header">
-        <button className="practice-back" onClick={onExit}>← LOBBY</button>
-        <span>TARGET HUNT // SOLO PRACTICE</span>
-        <span className="camera-state"><Camera size={14} /> {cameraReady ? 'CAMERA LIVE' : cameraUnavailable ? 'CAMERA OFFLINE' : 'CONNECTING'}</span>
+      <WeaponOverlay />
+      <header className="fps-header">
+        <div className="fps-time-block">
+          <button className="fps-pause" onClick={() => setPaused(current => !current)} aria-label={paused ? 'Resume mission' : 'Pause mission'}>
+            {paused ? <Play size={17} /> : <Pause size={17} />}
+          </button>
+          <div className="fps-time"><strong>{timeLabel}</strong><small>MISSION TIME</small></div>
+        </div>
+        <div className="fps-objective"><small>OBJECTIVE // TARGET HUNT</small><strong>TARGET DOWN <span>·</span> RAVEN</strong></div>
+        <div className="fps-camera-state"><span className={cameraReady ? 'live-dot' : 'idle-dot'} />{cameraReady ? 'CAMERA LIVE' : cameraUnavailable ? 'CAMERA OFFLINE' : 'CONNECTING'}</div>
       </header>
       {!cameraReady && (
-        <div className="camera-message" role="status">
-          {cameraUnavailable ? 'Camera access is unavailable. You can still use the practice range.' : 'Starting camera…'}
+        <div className="fps-camera-note" role="status">
+          {cameraUnavailable ? 'CAMERA OFFLINE // DRY RANGE' : 'CONNECTING CAMERA'}
         </div>
       )}
-      <div className="practice-hud">
-        <div><small>HITS</small><strong>{score}</strong></div>
-        <div><small>TIME</small><strong>00:{String(remaining).padStart(2, '0')}</strong></div>
-      </div>
-      {!finished && (
+      <aside className="fps-left-rail" aria-label="Ammo and hit count">
+        <small>MAG</small>
+        <div className="fps-ammo"><strong>{String(ammo).padStart(2, '0')}</strong><span>/{String(reserve).padStart(2, '0')}</span></div>
+        <div className="fps-ammo-meter"><span style={{ height: `${(ammo / 7) * 100}%` }} /></div>
+        <div className="fps-hit-count"><strong>{String(score).padStart(2, '0')}</strong><small>HITS</small></div>
+      </aside>
+      <div className="fps-reticle" aria-hidden="true"><Crosshair size={24} strokeWidth={1.4} /></div>
+      {!finished && !paused && (
         <button
-          className="practice-target"
+          className="practice-target fps-target"
           style={{ left: target.left, top: target.top }}
-          onClick={hitTarget}
-          aria-label={`Hit target. ${score} hits so far.`}
+          onClick={fire}
+          aria-label={`Fire at target. ${score} hits so far.`}
         ><span /></button>
       )}
-      {finished && (
-        <section className="practice-result" aria-live="polite">
-          <small>RANGE COMPLETE</small>
-          <h1>{score} HITS</h1>
-          <p>Solo target practice finished.</p>
-          <button className="play-button" onClick={onExit}>RETURN TO LOBBY</button>
+      <div className="fps-controls">
+        <button className={`fps-control fps-aim ${aiming ? 'active' : ''}`} onClick={() => setAiming(current => !current)} aria-pressed={aiming}>
+          <Crosshair size={24} /><span>{aiming ? 'AIM ON' : 'AIM'}</span>
+        </button>
+        <button className="fps-control fps-reload" onClick={reload} disabled={ammo >= 7 || reserve === 0 || finished} aria-label="Reload weapon">
+          <RotateCw size={22} /><span>RELOAD</span>
+        </button>
+        <button className="fps-control fps-fire" onClick={fire} disabled={finished || paused} aria-label="Fire weapon">
+          <Zap size={22} /><span>FIRE</span>
+        </button>
+      </div>
+      {notice && <div className="fps-notice" role="status">{notice}</div>}
+      {paused && !finished && (
+        <section className="fps-overlay" role="dialog" aria-modal="true" aria-label="Mission paused">
+          <small>PHOTON AR // SESSION PAUSED</small>
+          <h1>MISSION PAUSED</h1>
+          <button className="fps-overlay-primary" onClick={() => setPaused(false)}>RESUME</button>
+          <button className="fps-overlay-secondary" onClick={onExit}>EXIT TO LOBBY</button>
         </section>
       )}
-      <div className="practice-hint">TAP THE TARGETS TO SCORE</div>
+      {finished && (
+        <section className="fps-overlay" aria-live="polite">
+          <small>RANGE COMPLETE</small>
+          <h1>{score} HITS</h1>
+          <button className="fps-overlay-primary" onClick={onExit}>RETURN TO LOBBY</button>
+        </section>
+      )}
     </main>
   )
 }
